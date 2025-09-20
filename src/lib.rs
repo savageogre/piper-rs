@@ -344,7 +344,7 @@ impl VitsModel {
             }
         };
 
-        let audio = Vec::from(outputs.view().as_slice().unwrap());
+        let audio = Vec::from(outputs.1);
 
         Ok(Audio::new(
             audio.into(),
@@ -635,58 +635,26 @@ struct EncoderOutputs {
 impl EncoderOutputs {
     #[inline(always)]
     fn from_values(values: SessionOutputs) -> PiperResult<Self> {
-        let z = {
-            let z_t = match values["z"].try_extract_tensor::<f32>() {
-                Ok(out) => out,
-                Err(e) => {
-                    return Err(PiperError::OperationError(format!(
-                        "Failed to run model inference. Error: {}",
-                        e
-                    )))
-                }
-            };
-            z_t.view().clone().into_owned()
-        };
-        let y_mask = {
-            let y_mask_t = match values["y_mask"].try_extract_tensor::<f32>() {
-                Ok(out) => out,
-                Err(e) => {
-                    return Err(PiperError::OperationError(format!(
-                        "Failed to run model inference. Error: {}",
-                        e
-                    )))
-                }
-            };
-            y_mask_t.view().clone().into_owned()
-        };
+        let z_t = values["z"].try_extract_tensor::<f32>()?;
+        let z = ndarray::Array::from_shape_vec(z_t.0.clone(), z_t.1.to_vec()).unwrap();
+
+        let y_mask_t = values["y_mask"].try_extract_tensor::<f32>()?;
+        let y_mask =
+            ndarray::Array::from_shape_vec(y_mask_t.0.clone(), y_mask_t.1.to_vec()).unwrap();
+
         let p_duration = if values.contains_key("p_duration") {
-            let p_duration_t = match values["p_duration"].try_extract_tensor::<f32>() {
-                Ok(out) => out,
-                Err(e) => {
-                    return Err(PiperError::OperationError(format!(
-                        "Failed to run model inference. Error: {}",
-                        e
-                    )))
-                }
-            };
-            Some(p_duration_t.view().clone().into_owned())
+            let p_duration_t = values["p_duration"].try_extract_tensor::<f32>()?;
+            Some(
+                ndarray::Array::from_shape_vec(p_duration_t.0.clone(), p_duration_t.1.to_vec())
+                    .unwrap(),
+            )
         } else {
             None
         };
-        let g = if values.contains_key("g") {
-            let g_t = match values["g"].try_extract_tensor::<f32>() {
-                Ok(out) => out,
-                Err(e) => {
-                    return Err(PiperError::OperationError(format!(
-                        "Failed to run model inference. Error: {}",
-                        e
-                    )))
-                }
-            };
-            g_t.view().clone().into_owned()
-        } else {
-            Array1::<f32>::from_iter([]).into_dyn()
-        };
+
+        let g_t = values["g"].try_extract_tensor::<f32>()?;
+        let g = ndarray::Array::from_shape_vec(g_t.0.clone(), g_t.1.to_vec()).unwrap();
+
         Ok(Self {
             z,
             y_mask,
