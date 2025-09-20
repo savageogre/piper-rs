@@ -11,12 +11,13 @@ pub use audio::synth;
 use core::{Audio, AudioInfo, AudioSamples, AudioStreamIterator, Phonemes, PiperModel};
 pub use core::{PiperAudioResult, PiperError, PiperResult};
 
+use ndarray::IxDyn;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 const MIN_CHUNK_SIZE: isize = 44;
 const MAX_CHUNK_SIZE: usize = 1024;
@@ -72,15 +73,15 @@ fn create_inference_session(model_path: &Path) -> Result<Session, ort::Error> {
         .commit_from_file(model_path)
 }
 
-pub fn from_config_path(config_path: &Path) -> PiperResult<Arc<dyn PiperModel + Send + Sync>> {
+pub fn from_config_path(config_path: &Path) -> PiperResult<Arc<Mutex<dyn PiperModel + Send + Sync>>> {
     let (config, synth_config) = load_model_config(config_path)?;
     if config.streaming.unwrap_or_default() {
-        Ok(Arc::new(VitsStreamingModel::from_config(
+        Ok(Arc::new(Mutex::new(VitsStreamingModel::from_config(
             config,
             synth_config,
             &config_path.with_file_name("encoder.onnx"),
             &config_path.with_file_name("decoder.onnx"),
-        )?))
+        )?)))
     } else {
         let Some(onnx_filename) = config_path.file_stem() else {
             return Err(PiperError::OperationError(format!(
@@ -88,11 +89,11 @@ pub fn from_config_path(config_path: &Path) -> PiperResult<Arc<dyn PiperModel + 
                 config_path.display()
             )));
         };
-        Ok(Arc::new(VitsModel::from_config(
+        Ok(Arc::new(Mutex::new(VitsModel::from_config(
             config,
             synth_config,
             &config_path.with_file_name(onnx_filename),
-        )?))
+        )?)))
     }
 }
 
@@ -258,7 +259,7 @@ pub struct VitsModel {
     synth_config: RwLock<PiperSynthesisConfig>,
     config: ModelConfig,
     speaker_map: HashMap<i64, String>,
-    session: Session,
+    session: Mutex<Session>,
 }
 
 impl VitsModel {
@@ -274,7 +275,7 @@ impl VitsModel {
         onnx_path: &Path,
     ) -> PiperResult<Self> {
         let session = match create_inference_session(onnx_path) {
-            Ok(session) => session,
+            Ok(session) => Mutex::new(session),
             Err(err) => {
                 return Err(PiperError::OperationError(format!(
                     "Failed to initialize onnxruntime inference session: `{}`",
@@ -291,7 +292,7 @@ impl VitsModel {
             session,
         })
     }
-    fn infer_with_values(&self, input_phonemes: Vec<i64>) -> PiperAudioResult {
+    fn infer_with_values(&mut self, input_phonemes: Vec<i64>) -> PiperAudioResult {
         let synth_config = self.synth_config.read().unwrap();
 
         let input_len = input_phonemes.len();
@@ -309,7 +310,7 @@ impl VitsModel {
             None
         };
 
-        let session = &self.session;
+        let mut session = self.session.lock().unwrap();
         let timer = std::time::Instant::now();
         let outputs = {
             let mut inputs = vec![
@@ -374,7 +375,7 @@ impl PiperModel for VitsModel {
         self.do_phonemize_text(text)
     }
 
-    fn speak_batch(&self, phoneme_batches: Vec<String>) -> PiperResult<Vec<Audio>> {
+    fn speak_batch(&mut self, phoneme_batches: Vec<String>) -> PiperResult<Vec<Audio>> {
         let (pad_id, bos_id, eos_id) = self.get_meta_ids();
         let phoneme_batches = Vec::from_iter(
             phoneme_batches
@@ -388,7 +389,7 @@ impl PiperModel for VitsModel {
         Ok(retval)
     }
 
-    fn speak_one_sentence(&self, phonemes: String) -> PiperAudioResult {
+    fn speak_one_sentence(&mut self, phonemes: String) -> PiperAudioResult {
         let (pad_id, bos_id, eos_id) = self.get_meta_ids();
         let phonemes = self.phonemes_to_input_ids(&phonemes, pad_id, bos_id, eos_id);
         self.infer_with_values(phonemes)
@@ -436,8 +437,8 @@ pub struct VitsStreamingModel {
     synth_config: RwLock<PiperSynthesisConfig>,
     config: ModelConfig,
     speaker_map: HashMap<i64, String>,
-    encoder_model: Session,
-    decoder_model: Arc<Session>,
+    encoder_model: Mutex<Session>,
+    decoder_model: Arc<Mutex<Session>>,
 }
 
 impl VitsStreamingModel {
@@ -448,7 +449,7 @@ impl VitsStreamingModel {
         decoder_path: &Path,
     ) -> PiperResult<Self> {
         let encoder_model = match create_inference_session(encoder_path) {
-            Ok(model) => model,
+            Ok(model) => Mutex::new(model),
             Err(err) => {
                 return Err(PiperError::OperationError(format!(
                     "Failed to initialize onnxruntime inference session: `{}`",
@@ -457,7 +458,7 @@ impl VitsStreamingModel {
             }
         };
         let decoder_model = match create_inference_session(decoder_path) {
-            Ok(model) => Arc::new(model),
+            Ok(model) => Arc::new(Mutex::new(model)),
             Err(err) => {
                 return Err(PiperError::OperationError(format!(
                     "Failed to initialize onnxruntime inference session: `{}`",
@@ -476,10 +477,10 @@ impl VitsStreamingModel {
         })
     }
 
-    fn infer_with_values(&self, input_phonemes: Vec<i64>) -> PiperAudioResult {
+    fn infer_with_values(&mut self, input_phonemes: Vec<i64>) -> PiperAudioResult {
         let timer = std::time::Instant::now();
         let encoder_output = self.infer_encoder(input_phonemes)?;
-        let audio = encoder_output.infer_decoder(self.decoder_model.as_ref())?;
+        let audio = encoder_output.infer_decoder(&self.decoder_model)?;
         let inference_ms = timer.elapsed().as_millis() as f32;
         Ok(Audio::new(
             audio,
@@ -507,7 +508,8 @@ impl VitsStreamingModel {
             None
         };
 
-        let session = &self.encoder_model;
+        let mut session = self.encoder_model.lock().unwrap();
+
         {
             let mut inputs = vec![
                 SessionInputValue::from(Value::from_array(phoneme_inputs).unwrap()),
@@ -519,13 +521,14 @@ impl VitsStreamingModel {
                     Value::from_array(sid_tensor).unwrap(),
                 ));
             }
-            match session.run(SessionInputs::from(inputs.as_slice())) {
+            let result = match session.run(SessionInputs::from(inputs.as_slice())) {
                 Ok(ort_values) => EncoderOutputs::from_values(ort_values),
                 Err(e) => Err(PiperError::OperationError(format!(
                     "Failed to run model inference. Error: {}",
                     e
                 ))),
-            }
+            };
+            result
         }
     }
 }
@@ -547,7 +550,7 @@ impl PiperModel for VitsStreamingModel {
         self.do_phonemize_text(text)
     }
 
-    fn speak_batch(&self, phoneme_batches: Vec<String>) -> PiperResult<Vec<Audio>> {
+    fn speak_batch(&mut self, phoneme_batches: Vec<String>) -> PiperResult<Vec<Audio>> {
         let (pad_id, bos_id, eos_id) = self.get_meta_ids();
         let phoneme_batches = Vec::from_iter(
             phoneme_batches
@@ -560,7 +563,7 @@ impl PiperModel for VitsStreamingModel {
         }
         Ok(retval)
     }
-    fn speak_one_sentence(&self, phonemes: String) -> PiperAudioResult {
+    fn speak_one_sentence(&mut self, phonemes: String) -> PiperAudioResult {
         let (pad_id, bos_id, eos_id) = self.get_meta_ids();
         let phonemes = self.phonemes_to_input_ids(&phonemes, pad_id, bos_id, eos_id);
         self.infer_with_values(phonemes)
@@ -635,23 +638,53 @@ struct EncoderOutputs {
 impl EncoderOutputs {
     #[inline(always)]
     fn from_values(values: SessionOutputs) -> PiperResult<Self> {
-        let z_t = values["z"].try_extract_tensor::<f32>().map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
-        let z = ndarray::Array::from_shape_vec(ndarray::IxDyn(&z_t.0.dims().to_vec()), z_t.1.to_vec()).unwrap();
+        let z_t = values["z"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
+        let z = ndarray::Array::from_shape_vec(
+            ndarray::IxDyn(&z_t.0.iter().map(|d| *d as usize).collect::<Vec<_>>()),
+            z_t.1.to_vec(),
+        )
+        .unwrap();
 
-        let y_mask_t = values["y_mask"].try_extract_tensor::<f32>().map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
-        let y_mask = ndarray::Array::from_shape_vec(ndarray::IxDyn(&y_mask_t.0.dims().to_vec()), y_mask_t.1.to_vec()).unwrap();
+        let y_mask_t = values["y_mask"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
+        let y_mask = ndarray::Array::from_shape_vec(
+            ndarray::IxDyn(&y_mask_t.0.iter().map(|d| *d as usize).collect::<Vec<_>>()),
+            y_mask_t.1.to_vec(),
+        )
+        .unwrap();
 
         let p_duration = if values.contains_key("p_duration") {
-            let p_duration_t = values["p_duration"].try_extract_tensor::<f32>().map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
+            let p_duration_t = values["p_duration"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
             Some(
-                ndarray::Array::from_shape_vec(ndarray::IxDyn(&p_duration_t.0.dims().to_vec()), p_duration_t.1.to_vec()).unwrap(),
+                ndarray::Array::from_shape_vec(
+                    ndarray::IxDyn(
+                        &p_duration_t
+                            .0
+                            .iter()
+                            .map(|d| *d as usize)
+                            .collect::<Vec<_>>(),
+                    ),
+                    p_duration_t.1.to_vec(),
+                )
+                .unwrap(),
             )
         } else {
             None
         };
 
-        let g_t = values["g"].try_extract_tensor::<f32>().map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
-        let g = ndarray::Array::from_shape_vec(ndarray::IxDyn(&g_t.0.dims().to_vec()), g_t.1.to_vec()).unwrap();
+        let g_t = values["g"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
+        let g = ndarray::Array::from_shape_vec(
+            ndarray::IxDyn(&g_t.0.iter().map(|d| *d as usize).collect::<Vec<_>>()),
+            g_t.1.to_vec(),
+        )
+        .unwrap();
 
         Ok(Self {
             z,
@@ -660,7 +693,8 @@ impl EncoderOutputs {
             g,
         })
     }
-    fn infer_decoder(&self, session: &Session) -> PiperResult<AudioSamples> {
+    fn infer_decoder(&self, session: &Mutex<Session>) -> PiperResult<AudioSamples> {
+        let mut session = session.lock().unwrap();
         let outputs = {
             let mut inputs = vec![
                 SessionInputValue::from(Value::from_array(self.z.clone()).unwrap()),
@@ -692,7 +726,7 @@ impl EncoderOutputs {
 }
 
 struct SpeechStreamer {
-    decoder_model: Arc<Session>,
+    decoder_model: Arc<Mutex<Session>>,
     encoder_outputs: EncoderOutputs,
     mel_chunker: AdaptiveMelChunker,
     one_shot: bool,
@@ -700,7 +734,7 @@ struct SpeechStreamer {
 
 impl SpeechStreamer {
     fn new(
-        decoder_model: Arc<Session>,
+        decoder_model: Arc<Mutex<Session>>,
         encoder_outputs: EncoderOutputs,
         chunk_size: usize,
         chunk_padding: usize,
@@ -724,37 +758,53 @@ impl SpeechStreamer {
         mel_index: ndarray::Slice,
         audio_index: ndarray::Slice,
     ) -> PiperResult<AudioSamples> {
-        // println!("Mel index: {:?}\nAudio Index: {:?}", mel_index, audio_index);
         let audio = {
             let session = Arc::clone(&self.decoder_model);
             let z_view = self.encoder_outputs.z.view();
             let y_mask_view = self.encoder_outputs.y_mask.view();
             let z_chunk = z_view.slice_axis(Axis(2), mel_index);
             let y_mask_chunk = y_mask_view.slice_axis(Axis(2), mel_index);
+
             let mut inputs = vec![
-                SessionInputValue::from(Value::from_array(z_chunk).unwrap()),
-                SessionInputValue::from(Value::from_array(y_mask_chunk).unwrap()),
+                SessionInputValue::from(Value::from_array(z_chunk.to_owned()).unwrap()),
+                SessionInputValue::from(Value::from_array(y_mask_chunk.to_owned()).unwrap()),
             ];
             if !self.encoder_outputs.g.is_empty() {
                 inputs.push(SessionInputValue::from(
-                    Value::from_array(self.encoder_outputs.g.view()).unwrap(),
+                    Value::from_array(self.encoder_outputs.g.clone()).unwrap(),
                 ));
             }
-            let outputs = session
-                .run(SessionInputs::from(inputs.as_slice()))
-                .map_err(|e| {
+
+            // fully extract inside lock
+            let (shape, data): (Vec<usize>, Vec<f32>) = {
+                let mut locked = session.lock().unwrap();
+                let outputs = locked
+                    .run(SessionInputs::from(inputs.as_slice()))
+                    .map_err(|e| {
+                        PiperError::OperationError(format!(
+                            "Failed to run model inference. Error: {}",
+                            e
+                        ))
+                    })?;
+                let audio_t = outputs[0].try_extract_tensor::<f32>().map_err(|e| {
                     PiperError::OperationError(format!(
                         "Failed to run model inference. Error: {}",
                         e
                     ))
                 })?;
-            let audio_t = outputs[0].try_extract_tensor::<f32>().map_err(|e| {
-                PiperError::OperationError(format!("Failed to run model inference. Error: {}", e))
-            })?;
-            self.process_chunk_audio(audio_t.view().view(), audio_index)?
+                // convert to owned Vecs
+                (
+                    audio_t.0.iter().map(|d| *d as usize).collect(),
+                    audio_t.1.to_vec(),
+                )
+            };
+
+            let audio_view = ndarray::ArrayView::from_shape(IxDyn(&shape), &data).unwrap();
+            self.process_chunk_audio(audio_view, audio_index)?
         };
         Ok(audio)
     }
+
     #[inline(always)]
     fn process_chunk_audio(
         &mut self,
@@ -779,10 +829,7 @@ impl Iterator for SpeechStreamer {
         let (mel_index, audio_index) = self.mel_chunker.next()?;
         if self.one_shot {
             self.mel_chunker.consume();
-            Some(
-                self.encoder_outputs
-                    .infer_decoder(self.decoder_model.as_ref()),
-            )
+            Some(self.encoder_outputs.infer_decoder(&self.decoder_model))
         } else {
             Some(self.synthesize_chunk(mel_index, audio_index))
         }

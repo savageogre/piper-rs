@@ -5,7 +5,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc,Mutex};
 
 use crate::audio;
 use crate::core::{
@@ -221,11 +221,13 @@ impl PiperModel for PiperSpeechSynthesizer {
     fn phonemize_text(&self, text: &str) -> PiperResult<Phonemes> {
         self.0.phonemize_text(text)
     }
-    fn speak_batch(&self, phoneme_batches: Vec<String>) -> PiperResult<Vec<Audio>> {
-        self.0.speak_batch(phoneme_batches)
+    fn speak_batch(&mut self, phoneme_batches: Vec<String>) -> PiperResult<Vec<Audio>> {
+        let mut model = self.0.lock().unwrap();
+        model.speak_batch(phoneme_batches)
     }
-    fn speak_one_sentence(&self, phonemes: String) -> PiperAudioResult {
-        self.0.speak_one_sentence(phonemes)
+    fn speak_one_sentence(&mut self, phonemes: String) -> PiperAudioResult {
+        let mut model = self.0.lock().unwrap();
+        model.speak_one_sentence(phonemes)
     }
     fn get_default_synthesis_config(&self) -> PiperResult<Box<dyn Any>> {
         self.0.get_default_synthesis_config()
