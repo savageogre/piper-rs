@@ -635,25 +635,23 @@ struct EncoderOutputs {
 impl EncoderOutputs {
     #[inline(always)]
     fn from_values(values: SessionOutputs) -> PiperResult<Self> {
-        let z_t = values["z"].try_extract_tensor::<f32>()?;
-        let z = ndarray::Array::from_shape_vec(z_t.0.clone(), z_t.1.to_vec()).unwrap();
+        let z_t = values["z"].try_extract_tensor::<f32>().map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
+        let z = ndarray::Array::from_shape_vec(ndarray::IxDyn(&z_t.0.dims().to_vec()), z_t.1.to_vec()).unwrap();
 
-        let y_mask_t = values["y_mask"].try_extract_tensor::<f32>()?;
-        let y_mask =
-            ndarray::Array::from_shape_vec(y_mask_t.0.clone(), y_mask_t.1.to_vec()).unwrap();
+        let y_mask_t = values["y_mask"].try_extract_tensor::<f32>().map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
+        let y_mask = ndarray::Array::from_shape_vec(ndarray::IxDyn(&y_mask_t.0.dims().to_vec()), y_mask_t.1.to_vec()).unwrap();
 
         let p_duration = if values.contains_key("p_duration") {
-            let p_duration_t = values["p_duration"].try_extract_tensor::<f32>()?;
+            let p_duration_t = values["p_duration"].try_extract_tensor::<f32>().map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
             Some(
-                ndarray::Array::from_shape_vec(p_duration_t.0.clone(), p_duration_t.1.to_vec())
-                    .unwrap(),
+                ndarray::Array::from_shape_vec(ndarray::IxDyn(&p_duration_t.0.dims().to_vec()), p_duration_t.1.to_vec()).unwrap(),
             )
         } else {
             None
         };
 
-        let g_t = values["g"].try_extract_tensor::<f32>()?;
-        let g = ndarray::Array::from_shape_vec(g_t.0.clone(), g_t.1.to_vec()).unwrap();
+        let g_t = values["g"].try_extract_tensor::<f32>().map_err(|e| PiperError::OperationError(format!("ONNX error: {}", e)))?;
+        let g = ndarray::Array::from_shape_vec(ndarray::IxDyn(&g_t.0.dims().to_vec()), g_t.1.to_vec()).unwrap();
 
         Ok(Self {
             z,
@@ -665,12 +663,12 @@ impl EncoderOutputs {
     fn infer_decoder(&self, session: &Session) -> PiperResult<AudioSamples> {
         let outputs = {
             let mut inputs = vec![
-                SessionInputValue::from(Value::from_array(self.z.view()).unwrap()),
-                SessionInputValue::from(Value::from_array(self.y_mask.view()).unwrap()),
+                SessionInputValue::from(Value::from_array(self.z.clone()).unwrap()),
+                SessionInputValue::from(Value::from_array(self.y_mask.clone()).unwrap()),
             ];
             if !self.g.is_empty() {
                 inputs.push(SessionInputValue::from(
-                    Value::from_array(self.g.view()).unwrap(),
+                    Value::from_array(self.g.clone()).unwrap(),
                 ));
             }
             match session.run(SessionInputs::from(inputs.as_slice())) {
@@ -684,7 +682,7 @@ impl EncoderOutputs {
             }
         };
         match outputs[0].try_extract_tensor::<f32>() {
-            Ok(out) => Ok(Vec::from(out.view().as_slice().unwrap()).into()),
+            Ok(out) => Ok(out.1.to_vec().into()),
             Err(e) => Err(PiperError::OperationError(format!(
                 "Failed to run model inference. Error: {}",
                 e
